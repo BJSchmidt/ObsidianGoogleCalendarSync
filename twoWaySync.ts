@@ -128,6 +128,36 @@ export function fmAllDay(fm: Record<string, unknown> | undefined): boolean {
 	return !fmTime(fm['startTime']);
 }
 
+// True when the note says `allDay: false` but has no start time. fmAllDay()
+// still treats it as all-day (no time → all-day), but the note contradicts
+// itself, so the push paths warn about it instead of overriding it silently.
+export function fmAllDayOverridden(fm: Record<string, unknown> | undefined): boolean {
+	if (!fm) return false;
+	return (fm['allDay'] === false || fm['allDay'] === 'false') && !fmTime(fm['startTime']);
+}
+
+// How long a timed event lasts when the note has a start time but no end time.
+export const DEFAULT_EVENT_MINUTES = 60;
+
+// The end of a timed event as a day and an HH:MM time. With an endTime, that
+// is endTime on the effective end day. Without one, it is start + 1 hour,
+// which can roll over into the next day (23:30 → 00:30).
+export function timedEnd(
+	date: string,
+	startTime: string,
+	endTime: string | null | undefined,
+	endDate: string | null | undefined,
+): { date: string; time: string } {
+	if (endTime) return { date: effectiveEndDate(date, endDate), time: endTime };
+	const [h = 0, m = 0] = startTime.split(':').map(Number);
+	const total = h * 60 + m + DEFAULT_EVENT_MINUTES;
+	const mins = total % 1440;
+	return {
+		date: addDaysYmd(date, Math.floor(total / 1440)),
+		time: `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`,
+	};
+}
+
 // The day an event ends on. endDate only counts when it falls after `date`.
 // Other tools (the ticketing plugin, a hand edit) often move `date` and leave
 // endDate behind, so an event "ends" weeks before it starts — Google rejects
@@ -171,6 +201,8 @@ export class TwoWaySyncHandler {
 	// key -> how many times a push has been deferred because a G→O sync was running
 	private syncBusyRetries = new Map<string, number>();
 	private readonly MAX_SYNC_BUSY_RETRIES = 10;
+	// file paths already warned about `allDay: false` with no start time
+	private allDayOverrideWarned = new Set<string>();
 
 	constructor(
 		private app: App,
@@ -472,11 +504,10 @@ export class TwoWaySyncHandler {
 			);
 		if (localChanges.length === 0) return;
 
-		// Push-validity guard: only push when the event is in a complete, valid
-		// state. Timed events need both ends; all-day events only need a date.
-		const incomplete = current.allDay
-			? (!current.date ? 'date' : '')
-			: (!current.date ? 'date' : !current.endTime ? 'endTime' : '');
+		// Push-validity guard: only push when the event has a date. A timed
+		// event always has a start time (fmAllDay), and a missing end time
+		// gets the default length, the same as in handleNewEvent.
+		const incomplete = !current.date ? 'date' : '';
 		if (incomplete) {
 			console.log(
 				`[google-calendar-sync] push skipped for ${file.path}: missing ${incomplete}` +
@@ -484,6 +515,8 @@ export class TwoWaySyncHandler {
 			);
 			return;
 		}
+
+		this.warnAllDayOverride(file, fm);
 
 		const calendarId: string = (fm['cal-calendar-id'] as string) || this.getSettings().defaultCalendarId;
 		// startTime/endTime in the note are stored as LOCAL wall-clock (calendarFetcher
@@ -555,6 +588,19 @@ export class TwoWaySyncHandler {
 			this.notify(`"${merged.title}" was deleted in Google — restoring it.`, 8000);
 		}
 
+		// A timed note with a start but no end gets the default length. Put
+		// that end into the note too, so the note and Google agree.
+		const filledEnd = !merged.allDay && merged.startTime && !merged.endTime
+			? timedEnd(merged.date, merged.startTime, null, null)
+			: null;
+		if (filledEnd) {
+			merged = {
+				...merged,
+				endTime: filledEnd.time,
+				endDate: filledEnd.date !== merged.date ? filledEnd.date : null,
+			};
+		}
+
 		const patch = this.buildPatch(merged, fm, timezone, restoreCancelled);
 
 		try {
@@ -564,12 +610,16 @@ export class TwoWaySyncHandler {
 				...merged,
 				updated: updated.updated ?? merged.updated,
 			});
-			// Write the new updated timestamp back to the note silently
-			if (updated.updated && updated.updated !== fm['cal-updated']) {
+			// Write the new updated timestamp (and a filled-in end) back to the note silently
+			if ((updated.updated && updated.updated !== fm['cal-updated']) || filledEnd) {
 				const rawContent = await this.app.vault.read(file);
 				const body = this.noteManager.extractBody(rawContent);
 				const fmObj = this.noteManager.parseFrontmatter(rawContent);
-				fmObj['cal-updated'] = updated.updated;
+				if (updated.updated) fmObj['cal-updated'] = updated.updated;
+				if (filledEnd) {
+					fmObj['endTime'] = merged.endTime;
+					fmObj['endDate'] = merged.endDate;
+				}
 				const newContent = this.noteManager.buildNoteContent(fmObj, body);
 				this.noteManager.beginWrite();
 				try {
@@ -681,8 +731,10 @@ export class TwoWaySyncHandler {
 
 		// Build the Google event resource
 		const startTime = fmTime(fm['startTime']);
-		const endTime = fmTime(fm['endTime']);
+		let endTime = fmTime(fm['endTime']);
+		let endDateValue = fmDate(fm['endDate']) || null;
 		const allDay = fmAllDay(fm);
+		this.warnAllDayOverride(file, fm);
 
 		const event: calendar_v3.Schema$Event = {
 			summary: title,
@@ -697,10 +749,15 @@ export class TwoWaySyncHandler {
 			event.end = { date: addDaysYmd(endDate, 1) };
 		} else {
 			const tz = (fm['cal-timezone'] as string) || Intl.DateTimeFormat().resolvedOptions().timeZone;
-			const startDt = startTime ? toDateTime(date, startTime) : `${date}T00:00:00`;
-			const endDt = endTime ? toDateTime(effectiveEndDate(date, fmDate(fm['endDate'])), endTime) : startDt;
-			event.start = { dateTime: startDt, timeZone: tz };
-			event.end = { dateTime: endDt, timeZone: tz };
+			// fmAllDay() is false only when there is a start time.
+			const end = timedEnd(date, startTime!, endTime, endDateValue);
+			if (!endTime) {
+				// No end time: default length, written back into the note below.
+				endTime = end.time;
+				endDateValue = end.date !== date ? end.date : null;
+			}
+			event.start = { dateTime: toDateTime(date, startTime!), timeZone: tz };
+			event.end = { dateTime: toDateTime(end.date, end.time), timeZone: tz };
 		}
 
 		const attendees = fm['cal-attendees'];
@@ -732,7 +789,7 @@ export class TwoWaySyncHandler {
 			startTime: startTime ?? null,
 			endTime: endTime ?? null,
 			allDay,
-			endDate: fmDate(fm['endDate']) || null,
+			endDate: endDateValue,
 			location: (fm['cal-location'] as string) || '',
 			description: (fm['cal-description'] as string) || '',
 			attendees: Array.isArray(fm['cal-attendees'])
@@ -756,7 +813,7 @@ export class TwoWaySyncHandler {
 			startTime: startTime ?? null,
 			endTime: endTime ?? null,
 			allDay,
-			endDate: fmDate(fm['endDate']) || null,
+			endDate: endDateValue,
 			location: eventNote.location,
 			description: eventNote.description,
 			updated: eventNote.updated,
@@ -791,14 +848,12 @@ export class TwoWaySyncHandler {
 				patch.start = { date: current.date, dateTime: null };
 				patch.end = { date: addDaysYmd(endDate, 1), dateTime: null };
 			} else {
-				const startDt = current.startTime
-					? toDateTime(current.date, current.startTime)
-					: `${current.date}T00:00:00`;
-				// Honour endDate so events that run past midnight keep their real
-				// end instant instead of collapsing to before their own start.
-				const endDt = current.endTime
-					? toDateTime(effectiveEndDate(current.date, current.endDate), current.endTime)
-					: startDt;
+				// A timed event always has a start time (fmAllDay). timedEnd honours
+				// endDate so events that run past midnight keep their real end
+				// instant, and gives a missing end the default length.
+				const startDt = toDateTime(current.date, current.startTime!);
+				const end = timedEnd(current.date, current.startTime!, current.endTime, current.endDate);
+				const endDt = toDateTime(end.date, end.time);
 				// Null out date for all-day → timed conversions
 				patch.start = { date: null, dateTime: startDt, timeZone: timezone };
 				patch.end = { date: null, dateTime: endDt, timeZone: timezone };
@@ -853,6 +908,23 @@ export class TwoWaySyncHandler {
 			fn();
 		}, ms);
 		this.debounceTimers.set(key, handle);
+	}
+
+	// `allDay: false` with no start time syncs as all-day. Say so once per
+	// note, so the explicit `allDay: false` is not overridden silently.
+	private warnAllDayOverride(file: TFile, fm: Record<string, unknown>): void {
+		if (!fmAllDayOverridden(fm)) return;
+		console.log(
+			`[google-calendar-sync] ${file.path}: allDay is false but there is no startTime; syncing as all-day`,
+		);
+		if (this.allDayOverrideWarned.has(file.path)) return;
+		this.allDayOverrideWarned.add(file.path);
+		const title = String(fm['title'] ?? '') || file.basename;
+		new Notice(
+			`"${title}" has allDay: false but no start time, so it syncs as an all-day event. ` +
+			`Set a start time, or set allDay: true.`,
+			10000,
+		);
 	}
 
 	private notify(message: string, timeout?: number): void {
