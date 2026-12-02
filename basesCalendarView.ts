@@ -16,7 +16,7 @@ import Calendar from "@toast-ui/calendar";
 import type { EventObject, Options } from "@toast-ui/calendar";
 import { CalendarEventModal } from "./createEventModal";
 import type { NewEventFormData, GoogleCalendarListEntry } from "./types";
-import { fmAllDay, effectiveEndDate } from "./twoWaySync";
+import { fmAllDay, effectiveEndDate, timedEnd } from "./twoWaySync";
 
 /** TZDate from TUI Calendar — has getHours/getMinutes like Date */
 interface TZDateLike {
@@ -189,11 +189,13 @@ function toTuiEvents(events: CalendarEvent[]): EventObject[] {
 		}
 
 		const startTime = normalizeTo24h(ev.startTime);
-		const endTime = ev.endTime ? normalizeTo24h(ev.endTime) : startTime;
 		// A timed event can finish on a later day (23:00 → 00:00). endDate
 		// carries that; pinning the end to ev.date puts it before the start,
-		// and TUI drops such an event from the grid entirely.
-		const endDay = ev.endTime ? effectiveEndDate(ev.date, ev.endDate) : ev.date;
+		// and TUI drops such an event from the grid entirely. A missing end
+		// time gets the default length, the same as the push to Google.
+		const end = timedEnd(ev.date, startTime, ev.endTime ? normalizeTo24h(ev.endTime) : null, ev.endDate);
+		const endTime = end.time;
+		const endDay = end.date;
 		return {
 			id: ev.id,
 			calendarId: calId,

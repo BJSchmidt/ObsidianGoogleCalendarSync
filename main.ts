@@ -796,7 +796,7 @@ export default class GoogleCalendarSync extends Plugin {
 			'date: ',
 			'startTime: ',
 			'endTime: ',
-			'allDay: false',
+			'allDay: ',
 			'endDate: ',
 			'cal-location: ',
 			'cal-description: ',

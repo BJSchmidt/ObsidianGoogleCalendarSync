@@ -106,6 +106,12 @@ endTime: "15:00"
 
 The plugin will create the event in Google Calendar on the next save, write back the `cal-event-id`, and keep the note in sync. The note's filename and location are never changed by the plugin — only the frontmatter is managed.
 
+**How times are read:**
+- `startTime` and `endTime` set → a timed event.
+- Only `startTime` set → a timed event that lasts 1 hour. The plugin writes that `endTime` (and `endDate`, if it runs past midnight) back into the note when it pushes. The calendar views show the same 1 hour.
+- No `startTime` → an all-day event. This is true even when the note says `allDay: false`. In that case the plugin shows a notice once per note and logs it to the console. Set a start time, or set `allDay: true`, to clear it.
+- `allDay` can be left empty. The default template leaves it empty, so a note with only a `date` does not contradict itself.
+
 ---
 
 ## Calendar Views
@@ -229,6 +235,9 @@ node esbuild.config.mjs production
 
 # Type check only
 npx tsc -noEmit -skipLibCheck
+
+# Unit tests (pure helpers in twoWaySync.ts; 'obsidian' is stubbed)
+npm test
 ```
 
 Symlink into a vault for live development:
